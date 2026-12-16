@@ -56,6 +56,15 @@ class MainActivity : ComponentActivity() {
 
         handleIncomingShareIntent(intent)
 
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 100)
+        }
+        AccessibilityGuard.ensureEnabled(this)
+        KeepAliveService.start(this)
+
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
@@ -162,6 +171,8 @@ fun LedgerScreen(
     var serviceEnabled by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
     var healthText by remember { mutableStateOf(ServiceHealth.summary(context)) }
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var canWrite by remember { mutableStateOf(AccessibilityGuard.canWrite(context)) }
+    var autoOn by remember { mutableStateOf(AccessibilityGuard.autoEnabled(context)) }
     var editingEntry by remember { mutableStateOf<LedgerEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showDebugDialog by remember { mutableStateOf(false) }
@@ -188,6 +199,10 @@ fun LedgerScreen(
                 serviceEnabled = isAccessibilityServiceEnabled(context)
                 healthText = ServiceHealth.summary(context)
                 batteryExempt = isIgnoringBatteryOptimizations(context)
+                canWrite = AccessibilityGuard.canWrite(context)
+                autoOn = AccessibilityGuard.autoEnabled(context)
+                AccessibilityGuard.ensureEnabled(context)
+                KeepAliveService.start(context)
                 entries = db.getAllEntries()
             }
         }
@@ -270,6 +285,18 @@ fun LedgerScreen(
                 serviceEnabled = serviceEnabled,
                 batteryExempt = batteryExempt,
                 healthText = healthText,
+                canWrite = canWrite,
+                autoOn = autoOn,
+                onAutoChange = {
+                    autoOn = it
+                    AccessibilityGuard.setAuto(context, it)
+                    if (it) AccessibilityGuard.ensureEnabled(context)
+                },
+                onCopyCommand = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("adb", AccessibilityGuard.ADB_COMMAND))
+                    Toast.makeText(context, "Command copied", Toast.LENGTH_SHORT).show()
+                },
                 onBatteryClick = { requestBatteryExemption(context) },
                 onAppInfoClick = {
                     context.startActivity(
@@ -450,10 +477,14 @@ fun KeepAliveCard(
     serviceEnabled: Boolean,
     batteryExempt: Boolean,
     healthText: String,
+    canWrite: Boolean,
+    autoOn: Boolean,
+    onAutoChange: (Boolean) -> Unit,
+    onCopyCommand: () -> Unit,
     onBatteryClick: () -> Unit,
     onAppInfoClick: () -> Unit
 ) {
-    var expanded by remember { mutableStateOf(!serviceEnabled || !batteryExempt) }
+    var expanded by remember { mutableStateOf(!serviceEnabled || !batteryExempt || !canWrite) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -478,6 +509,37 @@ fun KeepAliveCard(
         }
         if (expanded) {
             Spacer(Modifier.height(6.dp))
+            Text(
+                if (canWrite) "Self-heal: ACTIVE - the reader is switched back on automatically"
+                else "Self-heal: needs a one-time setup",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (canWrite) Color(0xFF1B5E20) else Color(0xFFB71C1C)
+            )
+            if (!canWrite) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Connect the phone to a computer with USB debugging on and run this once:",
+                    fontSize = 11.sp,
+                    color = Color.DarkGray
+                )
+                Text(
+                    AccessibilityGuard.ADB_COMMAND,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color.Black
+                )
+                TextButton(onClick = onCopyCommand) { Text("Copy command") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Turn the reader back on automatically",
+                    modifier = Modifier.weight(1f),
+                    fontSize = 12.sp
+                )
+                Switch(checked = autoOn, onCheckedChange = onAutoChange)
+            }
+            Spacer(Modifier.height(4.dp))
             Text(healthText, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = Color.DarkGray)
             Spacer(Modifier.height(4.dp))
             Text(

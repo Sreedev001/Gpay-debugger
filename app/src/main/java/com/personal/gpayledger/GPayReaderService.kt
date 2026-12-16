@@ -12,6 +12,9 @@ class GPayReaderService : AccessibilityService() {
 
     companion object {
         private const val GPAY_PACKAGE = "com.google.android.apps.nbu.paisa.user"
+
+        @Volatile
+        var connected = false
     }
 
     private val db: LedgerDatabase by lazy { LedgerDatabase(applicationContext) }
@@ -39,17 +42,21 @@ class GPayReaderService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        connected = true
         ServiceHealth.mark(this, "connected")
+        KeepAliveService.start(this)
         Log.i("GPayLedger", "GPayReaderService connected")
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        connected = false
         ServiceHealth.mark(this, "unbound")
         Log.w("GPayLedger", "GPayReaderService unbound")
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        connected = false
         ServiceHealth.mark(this, "destroyed")
         Log.w("GPayLedger", "GPayReaderService destroyed")
         super.onDestroy()
