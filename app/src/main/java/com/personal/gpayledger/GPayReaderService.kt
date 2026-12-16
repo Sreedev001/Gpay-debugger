@@ -10,6 +10,10 @@ import java.util.Locale
 
 class GPayReaderService : AccessibilityService() {
 
+    companion object {
+        private const val GPAY_PACKAGE = "com.google.android.apps.nbu.paisa.user"
+    }
+
     private lateinit var db: LedgerDatabase
     private var lastSavedSignature: String = ""
 
@@ -40,14 +44,21 @@ class GPayReaderService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Strictly ignore everything outside Google Pay (including GPay Ledger's own windows)
+        val eventPkg = event?.packageName?.toString()
         val root = rootInActiveWindow ?: return
+        val rootPkg = root.packageName?.toString()
+        if (eventPkg != GPAY_PACKAGE && rootPkg != GPAY_PACKAGE) return
+        if (rootPkg != GPAY_PACKAGE) return
+
         val texts = mutableListOf<String>()
-        collectVisibleText(root, texts)
+        val debugLines = mutableListOf<String>()
+        collectVisibleText(root, texts, debugLines)
         if (texts.isEmpty()) return
 
         val dumpBuilder = StringBuilder()
-        dumpBuilder.appendLine("Scanned ${texts.size} nodes at ${currentTimestamp()}:")
-        texts.forEachIndexed { index, s -> dumpBuilder.appendLine("[$index] $s") }
+        dumpBuilder.appendLine("Accessibility scanned ${texts.size} nodes from GPay at ${currentTimestamp()}:")
+        debugLines.forEachIndexed { index, s -> dumpBuilder.appendLine("[$index] $s") }
 
         val parsed = parseReceipt(texts)
         if (parsed != null) {
@@ -148,19 +159,25 @@ class GPayReaderService : AccessibilityService() {
         )
     }
 
-    private fun collectVisibleText(node: AccessibilityNodeInfo?, out: MutableList<String>) {
+    private fun collectVisibleText(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<String>,
+        debugOut: MutableList<String>
+    ) {
         if (node == null) return
         val text = node.text?.toString()?.trim()
+        val desc = node.contentDescription?.toString()?.trim()
+
         if (!text.isNullOrEmpty()) {
             out.add(text)
-        } else {
-            val desc = node.contentDescription?.toString()?.trim()
-            if (!desc.isNullOrEmpty() && desc.startsWith("₹")) {
-                out.add(desc)
-            }
+            debugOut.add("[text] $text")
+        }
+        if (!desc.isNullOrEmpty() && desc != text) {
+            out.add(desc)
+            debugOut.add("[desc] $desc")
         }
         for (i in 0 until node.childCount) {
-            collectVisibleText(node.getChild(i), out)
+            collectVisibleText(node.getChild(i), out, debugOut)
         }
     }
 

@@ -23,7 +23,7 @@ object LedgerEvents {
     val dataChanged = _dataChanged.asSharedFlow()
 
     private val _lastDebugDump = MutableStateFlow(
-        "No Google Pay screen scanned yet.\nOpen a completed transaction in Google Pay after enabling the Accessibility Service."
+        "No receipt scanned yet.\nShare a Google Pay receipt to GPay Ledger, import a screenshot, or open a receipt with Accessibility enabled."
     )
     val lastDebugDump = _lastDebugDump.asStateFlow()
 

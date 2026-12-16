@@ -3,12 +3,16 @@ package com.personal.gpayledger
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -34,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.io.File
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
@@ -48,6 +53,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         db = LedgerDatabase(applicationContext)
 
+        handleIncomingShareIntent(intent)
+
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
@@ -57,7 +64,86 @@ class MainActivity : ComponentActivity() {
                     surface = Color.White
                 )
             ) {
-                LedgerScreen(db = db)
+                LedgerScreen(
+                    db = db,
+                    onImportUris = { uris -> processReceiptUris(uris) }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val uris = mutableListOf<Uri>()
+
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) uris.add(uri)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (list != null) uris.addAll(list)
+            }
+        }
+
+        if (uris.isNotEmpty()) {
+            // Clear action so rotating the phone doesn't re-process the same share intent
+            intent.action = Intent.ACTION_MAIN
+            processReceiptUris(uris)
+        }
+    }
+
+    private fun processReceiptUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        Toast.makeText(
+            this,
+            if (uris.size == 1) "Reading receipt..." else "Reading ${uris.size} receipts...",
+            Toast.LENGTH_SHORT
+        ).show()
+
+        var completed = 0
+        var savedCount = 0
+        var lastEntry: LedgerEntry? = null
+
+        uris.forEach { uri ->
+            ReceiptOcrParser.parseFromUri(this, uri) { entry, _ ->
+                completed++
+                if (entry != null) {
+                    val inserted = db.upsertCaptured(entry)
+                    if (inserted) savedCount++
+                    lastEntry = entry
+                    LedgerEvents.notifyDataChanged()
+                }
+                if (completed == uris.size) {
+                    val msg = when {
+                        uris.size == 1 && lastEntry != null -> {
+                            val e = lastEntry!!
+                            val remarkTag = if (e.remark.isNotBlank()) " • ${e.remark}" else ""
+                            if (savedCount > 0) "Saved: ${e.payee} (₹${e.amount.toInt()}$remarkTag)"
+                            else "Already logged: ${e.payee}"
+                        }
+                        savedCount > 0 -> "Saved $savedCount of ${uris.size} receipts"
+                        else -> "Could not read receipt. Tap the bug icon to inspect OCR log."
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -65,7 +151,10 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LedgerScreen(db: LedgerDatabase) {
+fun LedgerScreen(
+    db: LedgerDatabase,
+    onImportUris: (List<Uri>) -> Unit
+) {
     val context = LocalContext.current
     var entries by remember { mutableStateOf(db.getAllEntries()) }
     var searchQuery by remember { mutableStateOf("") }
@@ -75,13 +164,21 @@ fun LedgerScreen(db: LedgerDatabase) {
     var showDebugDialog by remember { mutableStateOf(false) }
     val debugDump by LedgerEvents.lastDebugDump.collectAsState()
 
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onImportUris(uris)
+        }
+    }
+
     LaunchedEffect(Unit) {
         LedgerEvents.dataChanged.collect {
             entries = db.getAllEntries()
         }
     }
 
-    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
@@ -123,6 +220,9 @@ fun LedgerScreen(db: LedgerDatabase) {
                     actionIconContentColor = Color.White
                 ),
                 actions = {
+                    IconButton(onClick = { imagePickerLauncher.launch("image/*") }) {
+                        Icon(Icons.Default.PhotoLibrary, contentDescription = "Import Receipt Screenshots")
+                    }
                     IconButton(onClick = { showDebugDialog = true }) {
                         Icon(Icons.Default.BugReport, contentDescription = "Scanner Debug Log")
                     }
@@ -151,9 +251,10 @@ fun LedgerScreen(db: LedgerDatabase) {
         ) {
             Spacer(Modifier.height(12.dp))
 
-            ServiceStatusCard(
-                enabled = serviceEnabled,
-                onOpenSettings = {
+            CaptureHintCard(
+                serviceEnabled = serviceEnabled,
+                onImportClick = { imagePickerLauncher.launch("image/*") },
+                onSettingsClick = {
                     context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }
             )
@@ -194,7 +295,7 @@ fun LedgerScreen(db: LedgerDatabase) {
                 ) {
                     Text(
                         text = if (entries.isEmpty()) {
-                            "No transactions yet.\nEnable the service above and open any completed Google Pay receipt."
+                            "No transactions yet.\n\nIn Google Pay, open any receipt -> tap Share -> pick GPay Ledger.\nOr tap the gallery icon above to import receipt screenshots."
                         } else {
                             "No entries match \"$searchQuery\""
                         },
@@ -251,11 +352,11 @@ fun LedgerScreen(db: LedgerDatabase) {
     if (showDebugDialog) {
         AlertDialog(
             onDismissRequest = { showDebugDialog = false },
-            title = { Text("GPay Scanner Debug Log") },
+            title = { Text("Scanner & OCR Debug Log") },
             text = {
                 Column(
                     modifier = Modifier
-                        .heightIn(max = 400.dp)
+                        .heightIn(max = 420.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     Text(
@@ -275,39 +376,50 @@ fun LedgerScreen(db: LedgerDatabase) {
 }
 
 @Composable
-fun ServiceStatusCard(enabled: Boolean, onOpenSettings: () -> Unit) {
-    val bgColor = if (enabled) Color(0xFFE8F5E9) else Color(0xFFFFF3E0)
-    val tintColor = if (enabled) Color(0xFF2E7D32) else Color(0xFFE65100)
+fun CaptureHintCard(
+    serviceEnabled: Boolean,
+    onImportClick: () -> Unit,
+    onSettingsClick: () -> Unit
+) {
+    val bgColor = Color(0xFFE8F5E9)
+    val tintColor = Color(0xFF1B5E20)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(bgColor)
-            .clickable { onOpenSettings() }
+            .clickable { onImportClick() }
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
-            imageVector = if (enabled) Icons.Default.CheckCircle else Icons.Default.Warning,
+            imageVector = Icons.Default.DocumentScanner,
             contentDescription = null,
             tint = tintColor
         )
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = if (enabled) "Auto-Capture Active" else "Enable GPay Reader Service",
+                text = "Share Receipt or Import Screenshot",
                 fontWeight = FontWeight.SemiBold,
-                color = tintColor
+                color = tintColor,
+                fontSize = 14.sp
             )
             Text(
-                text = if (enabled) "Open any completed GPay receipt to log its remark."
-                else "Tap here -> Installed apps -> GPay Remark Reader",
+                text = if (serviceEnabled) "OCR Ready • Accessibility Reader On"
+                else "Tap Share in GPay -> GPay Ledger (or tap here to pick screenshots)",
                 fontSize = 12.sp,
                 color = Color.DarkGray
             )
         }
-        Icon(Icons.Default.Settings, contentDescription = null, tint = tintColor)
+        IconButton(onClick = onSettingsClick) {
+            Icon(
+                imageVector = Icons.Default.Settings,
+                contentDescription = "Accessibility Settings",
+                tint = if (serviceEnabled) tintColor else Color(0xFFE65100)
+            )
+        }
     }
 }
 
