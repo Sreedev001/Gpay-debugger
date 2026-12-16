@@ -166,6 +166,8 @@ fun LedgerScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var showDebugDialog by remember { mutableStateOf(false) }
     val debugDump by LedgerEvents.lastDebugDump.collectAsState()
+    val bfRunning by BackfillControl.running.collectAsState()
+    val bfStatus by BackfillControl.status.collectAsState()
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetMultipleContents()
@@ -279,6 +281,21 @@ fun LedgerScreen(
                         )
                     )
                 }
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            BackfillCard(
+                running = bfRunning,
+                status = bfStatus,
+                onStart = {
+                    if (BackfillControl.start()) {
+                        val launch = context.packageManager
+                            .getLaunchIntentForPackage("com.google.android.apps.nbu.paisa.user")
+                        if (launch != null) context.startActivity(launch)
+                    }
+                },
+                onStop = { BackfillControl.stop() }
             )
 
             Spacer(Modifier.height(12.dp))
@@ -491,6 +508,44 @@ fun KeepAliveCard(
                 }
                 TextButton(onClick = onAppInfoClick) { Text("App info") }
             }
+        }
+    }
+}
+
+@Composable
+fun BackfillCard(
+    running: Boolean,
+    status: String,
+    onStart: () -> Unit,
+    onStop: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFFE3F2FD))
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Import old payments",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                color = Color(0xFF0D47A1)
+            )
+            Text(
+                text = if (running) status
+                else "$status\nTap Start, then open Google Pay > transaction history and leave the phone alone.",
+                fontSize = 11.sp,
+                color = Color.DarkGray
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        if (running) {
+            OutlinedButton(onClick = onStop) { Text("Stop") }
+        } else {
+            Button(onClick = onStart) { Text("Start") }
         }
     }
 }

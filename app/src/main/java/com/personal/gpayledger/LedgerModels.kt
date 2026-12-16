@@ -79,6 +79,7 @@ object ServiceHealth {
             line("Last scan", "last_event"),
             line("Unbound", "unbound"),
             line("Destroyed", "destroyed"),
+            line("Backfill", "backfill"),
             line("Last error", "error")
         ).joinToString("\n")
     }

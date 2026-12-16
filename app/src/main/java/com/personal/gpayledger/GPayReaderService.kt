@@ -1,7 +1,14 @@
 package com.personal.gpayledger
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.text.SimpleDateFormat
@@ -40,16 +47,22 @@ class GPayReaderService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         ServiceHealth.mark(this, "connected")
+        BackfillControl.starter = { handler.post { beginBackfill() } }
         Log.i("GPayLedger", "GPayReaderService connected")
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        BackfillControl.starter = null
+        if (BackfillControl.running.value) finishBackfill("Service stopped")
         ServiceHealth.mark(this, "unbound")
         Log.w("GPayLedger", "GPayReaderService unbound")
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        BackfillControl.starter = null
+        handler.removeCallbacksAndMessages(null)
+        if (BackfillControl.running.value) BackfillControl.finish("Service stopped")
         ServiceHealth.mark(this, "destroyed")
         Log.w("GPayLedger", "GPayReaderService destroyed")
         super.onDestroy()
@@ -94,16 +107,19 @@ class GPayReaderService : AccessibilityService() {
             dumpBuilder.appendLine("UPI Ref: ${parsed.upiRef}")
             LedgerEvents.updateDebugDump(dumpBuilder.toString())
 
-            if (parsed.signature != lastSavedSignature) {
-                val changed = db.upsertCaptured(parsed)
-                lastSavedSignature = parsed.signature
-                if (changed) {
-                    Log.d("GPayLedger", "Saved: $parsed")
-                    LedgerEvents.notifyDataChanged()
-                }
-            }
+            persist(parsed)
         } else {
             LedgerEvents.updateDebugDump(dumpBuilder.toString())
+        }
+    }
+
+    private fun persist(parsed: LedgerEntry) {
+        if (parsed.signature == lastSavedSignature) return
+        val changed = db.upsertCaptured(parsed)
+        lastSavedSignature = parsed.signature
+        if (changed) {
+            Log.d("GPayLedger", "Saved: $parsed")
+            LedgerEvents.notifyDataChanged()
         }
     }
 
@@ -207,6 +223,212 @@ class GPayReaderService : AccessibilityService() {
 
     private fun currentTimestamp(): String {
         return SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.getDefault()).format(Date())
+    }
+
+
+    // ------------------------------------------------------------------
+    // Backfill: walks Google Pay's transaction history, opens each payment
+    // so the normal receipt reader logs it, then goes back and continues.
+    // ------------------------------------------------------------------
+
+    private enum class BfState { WAIT_GPAY, LIST, WAIT_RECEIPT, WAIT_BACK }
+
+    private class Row(val key: String, val node: AccessibilityNodeInfo)
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var bfState = BfState.WAIT_GPAY
+    private var bfStateSince = 0L
+    private var bfStartedAt = 0L
+    private var bfLastInGpay = 0L
+    private var bfOpened = 0
+    private var bfSaved = 0
+    private var bfNoNewScrolls = 0
+    private var bfExtraBacks = 0
+    private val bfVisited = HashSet<String>()
+
+    private val bfTick = object : Runnable {
+        override fun run() {
+            try {
+                backfillStep()
+            } catch (t: Throwable) {
+                Log.e("GPayLedger", "Backfill step failed", t)
+                ServiceHealth.mark(this@GPayReaderService, "error", "backfill ${t.javaClass.simpleName}: ${t.message}")
+                finishBackfill("Stopped by an error: ${t.javaClass.simpleName}")
+            }
+            if (BackfillControl.running.value) handler.postDelayed(this, 900)
+        }
+    }
+
+    private fun beginBackfill() {
+        bfVisited.clear()
+        bfOpened = 0
+        bfSaved = 0
+        bfNoNewScrolls = 0
+        bfExtraBacks = 0
+        bfStartedAt = SystemClock.uptimeMillis()
+        bfLastInGpay = bfStartedAt
+        setBfState(BfState.WAIT_GPAY)
+        handler.removeCallbacks(bfTick)
+        handler.postDelayed(bfTick, 900)
+    }
+
+    private fun setBfState(state: BfState) {
+        bfState = state
+        bfStateSince = SystemClock.uptimeMillis()
+    }
+
+    private fun finishBackfill(reason: String) {
+        handler.removeCallbacks(bfTick)
+        val msg = "$reason. Opened $bfOpened, saved $bfSaved."
+        BackfillControl.finish(msg)
+        ServiceHealth.mark(this, "backfill", msg)
+        try {
+            Toast.makeText(applicationContext, "GPay Ledger: $msg", Toast.LENGTH_LONG).show()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun backfillStep() {
+        val now = SystemClock.uptimeMillis()
+        if (BackfillControl.stopRequested) return finishBackfill("Stopped")
+        if (now - bfStartedAt > 30 * 60_000L) return finishBackfill("Time limit reached")
+        if (bfOpened >= 500) return finishBackfill("Reached 500 payments")
+
+        val root = rootInActiveWindow
+        val inGpay = root?.packageName?.toString() == GPAY_PACKAGE
+        if (!inGpay || root == null) {
+            if (bfState == BfState.WAIT_GPAY) {
+                if (now - bfStartedAt > 3 * 60_000L) finishBackfill("Google Pay was not opened")
+            } else if (now - bfLastInGpay > 20_000L) {
+                finishBackfill("Google Pay left the screen")
+            }
+            return
+        }
+        bfLastInGpay = now
+
+        val texts = mutableListOf<String>()
+        collectVisibleText(root, texts, mutableListOf())
+        val parsed = parseReceipt(texts)
+        val rows = if (parsed == null) findRows(root) else emptyList()
+        val waited = now - bfStateSince
+
+        when (bfState) {
+            BfState.WAIT_GPAY -> {
+                if (parsed != null) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                } else if (rows.isNotEmpty()) {
+                    BackfillControl.update("Reading history...")
+                    setBfState(BfState.LIST)
+                } else if (now - bfStartedAt > 3 * 60_000L) {
+                    finishBackfill("No transaction list found")
+                }
+            }
+
+            BfState.LIST -> {
+                if (parsed != null) {
+                    // A receipt is already showing (e.g. opened earlier); log it and go back.
+                    persist(parsed)
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    setBfState(BfState.WAIT_BACK)
+                    return
+                }
+                val next = rows.firstOrNull { it.key !in bfVisited }
+                if (next != null) {
+                    bfNoNewScrolls = 0
+                    bfVisited.add(next.key)
+                    bfOpened++
+                    BackfillControl.update("Reading history... opened $bfOpened, saved $bfSaved")
+                    if (tapNode(next.node)) setBfState(BfState.WAIT_RECEIPT)
+                } else {
+                    val scroller = findScrollable(root)
+                    if (scroller == null || bfNoNewScrolls >= 4) {
+                        finishBackfill("Reached the end of history")
+                    } else {
+                        bfNoNewScrolls++
+                        scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                    }
+                }
+            }
+
+            BfState.WAIT_RECEIPT -> {
+                if (parsed != null) {
+                    persist(parsed)
+                    bfSaved++
+                    bfExtraBacks = 0
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    setBfState(BfState.WAIT_BACK)
+                } else if (waited > 5000) {
+                    if (rows.isNotEmpty()) {
+                        // Tap did nothing; we are still on the list. Skip this row.
+                        setBfState(BfState.LIST)
+                    } else {
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                        setBfState(BfState.WAIT_BACK)
+                    }
+                }
+            }
+
+            BfState.WAIT_BACK -> {
+                if (parsed == null && rows.isNotEmpty()) {
+                    setBfState(BfState.LIST)
+                } else if (waited > 3000) {
+                    if (++bfExtraBacks > 3) return finishBackfill("Lost track of the screen")
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    setBfState(BfState.WAIT_BACK)
+                }
+            }
+        }
+    }
+
+    /** Rows of the history list: clickable containers that show a rupee amount. */
+    private fun findRows(root: AccessibilityNodeInfo): List<Row> {
+        val result = LinkedHashMap<String, Row>()
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 40) return
+            val text = node.text?.toString().orEmpty()
+            val desc = node.contentDescription?.toString().orEmpty()
+            if (text.contains("₹") || desc.contains("₹")) {
+                var anc: AccessibilityNodeInfo? = node
+                var hops = 0
+                while (anc != null && !anc.isClickable && hops < 6) {
+                    anc = anc.parent
+                    hops++
+                }
+                if (anc != null && anc.isClickable) {
+                    val parts = mutableListOf<String>()
+                    collectVisibleText(anc, parts, mutableListOf())
+                    if (parts.size in 2..15) {
+                        val key = parts.joinToString("|")
+                        if (!result.containsKey(key)) result[key] = Row(key, anc)
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) walk(node.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        return result.values.toList()
+    }
+
+    private fun findScrollable(root: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (root == null || depth > 40) return null
+        if (root.isScrollable && root.childCount > 2) return root
+        for (i in 0 until root.childCount) {
+            val found = findScrollable(root.getChild(i), depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun tapNode(node: AccessibilityNodeInfo): Boolean {
+        if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (r.isEmpty) return false
+        val path = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
+            .build()
+        return dispatchGesture(gesture, null, null)
     }
 
     override fun onInterrupt() {
