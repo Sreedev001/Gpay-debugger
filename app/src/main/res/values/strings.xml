@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GPay Ledger</string>
+    <string name="accessibility_service_label">GPay Remark Reader</string>
+    <string name="accessibility_service_description">Reads completed Google Pay receipt screens to automatically log payee, amount, and custom remarks into your private local ledger.</string>
+</resources>
