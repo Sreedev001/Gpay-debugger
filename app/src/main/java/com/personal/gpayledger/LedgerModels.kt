@@ -1,5 +1,9 @@
 package com.personal.gpayledger
 
+import android.content.Context
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -49,5 +53,33 @@ object CategoryGuesser {
             listOf("home", "rent", "hardware", "repair", "plumber", "paint").any { text.contains(it) } -> "Home"
             else -> "General"
         }
+    }
+}
+
+/** Records when the accessibility service connects/stops/crashes so we can see why it turned off. */
+object ServiceHealth {
+    private const val PREFS = "service_health"
+
+    fun mark(context: Context, key: String, detail: String = "") {
+        try {
+            val stamp = SimpleDateFormat("dd MMM, h:mm:ss a", Locale.getDefault()).format(Date())
+            val value = if (detail.isBlank()) stamp else "$stamp - $detail"
+            context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(key, value).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun summary(context: Context): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        fun line(label: String, key: String) = "$label: ${prefs.getString(key, "never")}"
+        return listOf(
+            line("Connected", "connected"),
+            line("Last scan", "last_event"),
+            line("Unbound", "unbound"),
+            line("Destroyed", "destroyed"),
+            line("Last error", "error")
+        ).joinToString("\n")
     }
 }

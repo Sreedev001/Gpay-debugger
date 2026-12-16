@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import android.widget.Toast
@@ -159,6 +160,8 @@ fun LedgerScreen(
     var entries by remember { mutableStateOf(db.getAllEntries()) }
     var searchQuery by remember { mutableStateOf("") }
     var serviceEnabled by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
+    var healthText by remember { mutableStateOf(ServiceHealth.summary(context)) }
+    var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var editingEntry by remember { mutableStateOf<LedgerEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showDebugDialog by remember { mutableStateOf(false) }
@@ -183,6 +186,8 @@ fun LedgerScreen(
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 serviceEnabled = isAccessibilityServiceEnabled(context)
+                healthText = ServiceHealth.summary(context)
+                batteryExempt = isIgnoringBatteryOptimizations(context)
                 entries = db.getAllEntries()
             }
         }
@@ -256,6 +261,23 @@ fun LedgerScreen(
                 onImportClick = { imagePickerLauncher.launch("image/*") },
                 onSettingsClick = {
                     context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            KeepAliveCard(
+                serviceEnabled = serviceEnabled,
+                batteryExempt = batteryExempt,
+                healthText = healthText,
+                onBatteryClick = { requestBatteryExemption(context) },
+                onAppInfoClick = {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                    )
                 }
             )
 
@@ -419,6 +441,56 @@ fun CaptureHintCard(
                 contentDescription = "Accessibility Settings",
                 tint = if (serviceEnabled) tintColor else Color(0xFFE65100)
             )
+        }
+    }
+}
+
+@Composable
+fun KeepAliveCard(
+    serviceEnabled: Boolean,
+    batteryExempt: Boolean,
+    healthText: String,
+    onBatteryClick: () -> Unit,
+    onAppInfoClick: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(!serviceEnabled || !batteryExempt) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFFFFF3E0))
+            .padding(12.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (serviceEnabled) "Background reader: ON" else "Background reader: OFF (re-enable in Accessibility)",
+                modifier = Modifier.weight(1f),
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+                color = Color(0xFFE65100)
+            )
+            Text(if (expanded) "Hide" else "Details", fontSize = 12.sp, color = Color.DarkGray)
+        }
+        if (expanded) {
+            Spacer(Modifier.height(6.dp))
+            Text(healthText, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = Color.DarkGray)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Tip: lock this app in Recents and don't swipe it away. Updating/reinstalling the APK always turns the accessibility switch off.",
+                fontSize = 11.sp,
+                color = Color.DarkGray
+            )
+            Row {
+                TextButton(onClick = onBatteryClick, enabled = !batteryExempt) {
+                    Text(if (batteryExempt) "Battery: unrestricted" else "Allow unrestricted battery")
+                }
+                TextButton(onClick = onAppInfoClick) { Text("App info") }
+            }
         }
     }
 }
@@ -642,6 +714,24 @@ fun EntryEditorDialog(
 private fun formatInr(amount: Double): String {
     val fmt = NumberFormat.getCurrencyInstance(Locale("en", "IN"))
     return fmt.format(amount)
+}
+
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+private fun requestBatteryExemption(context: Context) {
+    try {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${context.packageName}")
+            )
+        )
+    } catch (_: Exception) {
+        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+    }
 }
 
 private fun isAccessibilityServiceEnabled(context: Context): Boolean {

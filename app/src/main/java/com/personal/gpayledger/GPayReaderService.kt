@@ -14,7 +14,7 @@ class GPayReaderService : AccessibilityService() {
         private const val GPAY_PACKAGE = "com.google.android.apps.nbu.paisa.user"
     }
 
-    private lateinit var db: LedgerDatabase
+    private val db: LedgerDatabase by lazy { LedgerDatabase(applicationContext) }
     private var lastSavedSignature: String = ""
 
     private val ignoredRemarkLabels = setOf(
@@ -39,11 +39,33 @@ class GPayReaderService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        db = LedgerDatabase(applicationContext)
+        ServiceHealth.mark(this, "connected")
         Log.i("GPayLedger", "GPayReaderService connected")
     }
 
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        ServiceHealth.mark(this, "unbound")
+        Log.w("GPayLedger", "GPayReaderService unbound")
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        ServiceHealth.mark(this, "destroyed")
+        Log.w("GPayLedger", "GPayReaderService destroyed")
+        super.onDestroy()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // An uncaught exception here makes Android disable the service, so never let one escape.
+        try {
+            handleEvent(event)
+        } catch (t: Throwable) {
+            Log.e("GPayLedger", "Event handling failed", t)
+            ServiceHealth.mark(this, "error", "${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun handleEvent(event: AccessibilityEvent?) {
         // Strictly ignore everything outside Google Pay (including GPay Ledger's own windows)
         val eventPkg = event?.packageName?.toString()
         val root = rootInActiveWindow ?: return
@@ -55,6 +77,7 @@ class GPayReaderService : AccessibilityService() {
         val debugLines = mutableListOf<String>()
         collectVisibleText(root, texts, debugLines)
         if (texts.isEmpty()) return
+        ServiceHealth.mark(this, "last_event")
 
         val dumpBuilder = StringBuilder()
         dumpBuilder.appendLine("Accessibility scanned ${texts.size} nodes from GPay at ${currentTimestamp()}:")
@@ -162,9 +185,10 @@ class GPayReaderService : AccessibilityService() {
     private fun collectVisibleText(
         node: AccessibilityNodeInfo?,
         out: MutableList<String>,
-        debugOut: MutableList<String>
+        debugOut: MutableList<String>,
+        depth: Int = 0
     ) {
-        if (node == null) return
+        if (node == null || depth > 40 || out.size > 1500) return
         val text = node.text?.toString()?.trim()
         val desc = node.contentDescription?.toString()?.trim()
 
@@ -177,7 +201,7 @@ class GPayReaderService : AccessibilityService() {
             debugOut.add("[desc] $desc")
         }
         for (i in 0 until node.childCount) {
-            collectVisibleText(node.getChild(i), out, debugOut)
+            collectVisibleText(node.getChild(i), out, debugOut, depth + 1)
         }
     }
 
@@ -185,5 +209,7 @@ class GPayReaderService : AccessibilityService() {
         return SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.getDefault()).format(Date())
     }
 
-    override fun onInterrupt() {}
+    override fun onInterrupt() {
+        ServiceHealth.mark(this, "unbound", "interrupted")
+    }
 }
